@@ -1,0 +1,334 @@
+diff --git a/crates/darner-gpu/src/cores.rs b/crates/darner-gpu/src/cores.rs
+index bfa668b..cea1494 100644
+--- a/crates/darner-gpu/src/cores.rs
++++ b/crates/darner-gpu/src/cores.rs
+@@ -32,6 +32,13 @@ fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
+     sets
+ }
+ 
++/// The sets of the slowest classes, if there are faster ones too (e.g. Intel E-Cores).
++fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
++    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
++    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
++    if slow.len() == sets.len() { Vec::new() } else { slow }
++}
++
+ /// The sets of the fastest class, if there are slower ones too.
+ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
+     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+@@ -342,6 +349,40 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
+     }
+ }
+ 
++/// Routes genuinely low-priority maintenance threads (sweep, defrag, library trim)
++/// onto slow/E-cores on hybrid Intel CPUs where `placed()` is `None`, without
++/// throttling latency-sensitive pipeline loaders or DirectStorage I/O workers.
++/// (`DARNER_SLOW_BG_CORES=0` turns this off.)
++pub(crate) fn keep_maintenance_off_fast_cores(what: &str) {
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
++    if let Some((_, rest)) = placed() {
++        // SAFETY: our own thread and a list of the system's own set ids.
++        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
++            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
++        }
++        return;
++    }
++    static BG_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*BG_ON.get_or_init(|| std::env::var_os("DARNER_SLOW_BG_CORES").is_none_or(|v| v != "0")) {
++        return;
++    }
++    static SLOW: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
++    let (slow, of) = SLOW.get_or_init(|| {
++        let sets = cpu_sets();
++        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
++        (slow_of(&classes), sets.len())
++    });
++    if slow.is_empty() {
++        return;
++    }
++    // SAFETY: our own thread and a list of the system's own set ids.
++    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), slow.as_ptr(), slow.len() as u32) } == 0 {
++        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the maintenance thread could not be kept on the slow cores");
++    } else {
++        tracing::info!(what, slow = slow.len(), of, "maintenance thread placed on slow/E-cores (DARNER_SLOW_BG_CORES=0: not)");
++    }
++}
++
+ /// `DARNER_PIPELINE_FAST_CORES=n`: a pipeline worker making one that took
+ /// 10 s or more before (the slow list's time) is kept on the fast cores from
+ /// logical processor `n` on while it makes it, and let go after; the `n`
+diff --git a/crates/darner-gpu/src/descriptor/host.rs b/crates/darner-gpu/src/descriptor/host.rs
+index ca33ae4..b6fd587 100644
+--- a/crates/darner-gpu/src/descriptor/host.rs
++++ b/crates/darner-gpu/src/descriptor/host.rs
+@@ -6291,9 +6291,9 @@ impl HostHeap {
+                             }
+                             let at = made.at;
+                             let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + at as usize * views_step };
+-                            let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (at + 1) as usize * views_step };
++                            let slot_twin = twins.then_some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (at + 1) as usize * views_step });
+                             let mut bias = 0;
+-                            let Some(kept) = make_twinned(&made.view, slot_main, Some(slot_twin), Some(&mut bias)) else {
++                            let Some(kept) = make_twinned(&made.view, slot_main, slot_twin, Some(&mut bias)) else {
+                                 views.made.remove(&words);
+                                 return None;
+                             };
+@@ -6320,9 +6320,9 @@ impl HostHeap {
+             {
+                 return None;
+             }
+-            let twin = twinned(&view);
++            let twin = twins && twinned(&view);
+             let mut bias = 0;
+-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut bias))?;
++            let kept = make_twinned(&view, views.slot(at), twins.then_some(views.slot(at + 1)), Some(&mut bias))?;
+             let stride_word = view_stride_word(&view) | (bias << darner_shader::emit::VIEW_START_SHIFT);
+             let texture = is_texture_view(&view);
+             let buf_copy = if fast && !texture && matches!(view, View::Placed(..)) && placed_texture(&view).is_none() {
+diff --git a/crates/darner-gpu/src/host/sweeper.rs b/crates/darner-gpu/src/host/sweeper.rs
+index 4e6d420..c71abe2 100644
+--- a/crates/darner-gpu/src/host/sweeper.rs
++++ b/crates/darner-gpu/src/host/sweeper.rs
+@@ -183,7 +183,7 @@ fn thread() -> bool {
+ }
+ 
+ fn run() {
+-    crate::cores::keep_off_the_frames_cores("darner-sweep");
++    crate::cores::keep_maintenance_off_fast_cores("darner-sweep");
+     {
+         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+         // SAFETY: this thread's own priority.
+diff --git a/crates/darner-gpu/src/host/uav_pool.rs b/crates/darner-gpu/src/host/uav_pool.rs
+index 8827eae..ceac2f6 100644
+--- a/crates/darner-gpu/src/host/uav_pool.rs
++++ b/crates/darner-gpu/src/host/uav_pool.rs
+@@ -233,7 +233,8 @@ fn high_vram_usage() -> (bool, bool) {
+         return (false, false);
+     }
+     let pct = u128::from(used) * 100 / u128::from(budget);
+-    (pct >= 88, pct >= 95)
++    // Keep a warm scratch floor between 90-97% instead of thrashing 0-byte wipes on 8 GB GPUs.
++    (pct >= 90, pct >= 98)
+ }
+ 
+ fn maybe_window_trim() {
+@@ -289,8 +290,10 @@ pub(super) fn sweep_uav_spare() {
+     if crate::residency::critical_commit() || vram_critical {
+         trim_uav_spare_to(0);
+     } else if crate::residency::pressured() || vram_high {
+-        let floor = if vram_high || !keeps_under_pressure() {
++        let floor = if !keeps_under_pressure() {
+             0
++        } else if vram_high {
++            UAV_SPARE_WARM_FLOOR / 2
+         } else {
+             UAV_SPARE_WARM_FLOOR
+         };
+diff --git a/crates/darner-gpu/src/pipeline/library.rs b/crates/darner-gpu/src/pipeline/library.rs
+index 9973ac0..2554d5b 100644
+--- a/crates/darner-gpu/src/pipeline/library.rs
++++ b/crates/darner-gpu/src/pipeline/library.rs
+@@ -562,13 +562,26 @@ pub(crate) fn trim() {
+     {
+         return;
+     }
+-    let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
++    let avail = crate::host::available_physical_ram();
++    static MIN_AVAIL: OnceLock<u64> = OnceLock::new();
++    let trim_below = *MIN_AVAIL.get_or_init(|| {
++        std::env::var("DARNER_LIBRARY_TRIM_BELOW_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(0)
++            << 20
++    });
++    if trim_below > 0 && avail.is_some_and(|a| a > trim_below) {
++        return;
++    }
++    let quiet_ms = crate::host::ram_idle_ms(avail);
+     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
+         || TRIMMED.swap(true, Ordering::Relaxed)
+     {
+         return;
+     }
+     let work = move || {
++        crate::cores::keep_maintenance_off_fast_cores("darner-library-trim");
+         // SAFETY: the view lives as long as the library, which is never
+         // dropped. Unlocking pages that are not locked fails, as expected,
+         // and takes them out of the working set: the documented way to let
+diff --git a/crates/darner-gpu/src/pool.rs b/crates/darner-gpu/src/pool.rs
+index 731e7fc..b7947b9 100644
+--- a/crates/darner-gpu/src/pool.rs
++++ b/crates/darner-gpu/src/pool.rs
+@@ -178,18 +178,39 @@ fn trim_ms() -> u64 {
+     })
+ }
+ 
+-/// The card's memory above which no empty texture block is kept
+-/// (`DARNER_POOL_TRIM_CARD_MB`, else 10,000 MB).
+-fn card_target() -> u64 {
+-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++/// Explicit `DARNER_POOL_TRIM_CARD_MB` override, if set.
++fn explicit_card_target() -> Option<u64> {
++    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+     *BYTES.get_or_init(|| {
+-        std::env::var("DARNER_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
++        std::env::var("DARNER_POOL_TRIM_CARD_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|mb| mb << 20)
+     })
+ }
+ 
+-/// Whether the process uses more of the card's own memory than [`card_target`].
++/// The card's memory above which no empty texture block is kept
++/// (`DARNER_POOL_TRIM_CARD_MB`, else 10,000 MB fallback when budget is unknown).
++fn card_target() -> u64 {
++    explicit_card_target().unwrap_or(10_000 << 20)
++}
++
++/// Dynamic card target for empty texture block trimming: explicit override if set,
++/// otherwise 82% of the card's planned DXGI budget (capped at 10,000 MiB) so
++/// 8 GB GPUs actively reclaim empty texture blocks instead of waiting for 10 GB.
++fn card_target_for(budget: u64) -> u64 {
++    if let Some(v) = explicit_card_target() {
++        return v;
++    }
++    if budget == 0 {
++        return 10_000 << 20;
++    }
++    ((budget / 100) * 82).min(10_000 << 20)
++}
++
++/// Whether the process uses more of the card's own memory than [`card_target_for`].
+ fn card_over_target(memory: Option<[u64; 4]>) -> bool {
+-    memory.is_some_and(|[_, used, ..]| used > card_target())
++    memory.is_some_and(|[budget, used, ..]| used > card_target_for(budget))
+ }
+ 
+ /// The empty blocks `pool` keeps now of the `limit` the rules give
+diff --git a/crates/darner-gpu/src/resource.rs b/crates/darner-gpu/src/resource.rs
+index 5d90ef0..f6c54e5 100644
+--- a/crates/darner-gpu/src/resource.rs
++++ b/crates/darner-gpu/src/resource.rs
+@@ -3228,8 +3228,8 @@ fn hosted_with(
+             r.host.slot_returned.store(now.max(1), Relaxed);
+         }
+     }
+-    // Texture residency mode 2: asked for by a list, not by a slot's making.
+-    if texres::two() && !crate::descriptor::describing() {
++    // Texture residency mode 2 or standalone block defrag: asked for by a list, not by a slot's making.
++    if (texres::two() || texres::defrag_active()) && !crate::descriptor::describing() {
+         let frame = crate::frame::current();
+         if r.host.asked.load(Relaxed) != frame {
+             r.host.asked.store(frame, Relaxed);
+@@ -3806,11 +3806,24 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+ /// uploaded (black faces, the phone's screen empty) until the reserve was
+ /// cut by hand. Sized by the peak, the same run keeps 195 MB, and the
+ /// targets of a 1440p world (peak 2.9 GB) still get what they had.
++#[cfg(any(windows, test))]
++fn targets_growth_percent() -> u64 {
++    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *PCT.get_or_init(|| {
++        std::env::var("DARNER_TARGETS_GROWTH_PERCENT")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .map(|p| p.clamp(100, 200))
++            .unwrap_or(150)
++    })
++}
++
+ #[cfg(any(windows, test))]
+ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+-    /// Room for targets to grow into while they are still being made.
+-    const LEAST: u64 = 256 << 20;
+-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
++    // Room for targets to grow into while they are still being made.
++    let pct = targets_growth_percent();
++    let least: u64 = if pct <= 125 { 128 << 20 } else { 256 << 20 };
++    (peak.saturating_mul(pct) / 100).max(least).min(most).saturating_sub(targets)
+ }
+ 
+ /// What [`room`] weighs now, in MB, for the log: the card's budget, its
+diff --git a/crates/darner-gpu/src/resource/texres.rs b/crates/darner-gpu/src/resource/texres.rs
+index e2b3e78..fbd77c8 100644
+--- a/crates/darner-gpu/src/resource/texres.rs
++++ b/crates/darner-gpu/src/resource/texres.rs
+@@ -229,19 +229,24 @@ mod three;
+ 
+ pub(super) use three::{grow_three, marks_cadence, marks_read};
+ 
+-/// Whether the texture blocks are compacted (`DARNER_TEX_DEFRAG=1`, with
+-/// mode 2; not with the page map, which follows each host copy).
++/// Whether the texture blocks are compacted (`DARNER_TEX_DEFRAG=1`): works both with
++/// mode 2 and standalone (without requiring `DARNER_SAMPLED_MARKS=1`); off with the page map.
+ fn defrag_on() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| {
+         let asked = std::env::var_os("DARNER_TEX_DEFRAG").is_some_and(|v| v == "1");
+-        if asked && !two() {
+-            tracing::warn!("DARNER_TEX_DEFRAG=1 needs DARNER_TEX_RESIDENCY=2: the texture blocks are not compacted");
++        let ok = asked && crate::pool::on() && !crate::pagemap::on();
++        if ok && !two() {
++            tracing::info!("texture block defragmentation enabled standalone (DARNER_TEX_DEFRAG=1 without DARNER_TEX_RESIDENCY=2)");
+         }
+-        asked && two() && crate::pool::on() && !crate::pagemap::on()
++        ok
+     })
+ }
+ 
++pub(super) fn defrag_active() -> bool {
++    defrag_on()
++}
++
+ /// Whether texture residency is on: `DARNER_TEX_RESIDENCY=1` (or 2) with
+ /// the marks (`DARNER_SAMPLED_MARKS=1`); without them it says so once and
+ /// is off, for no texture's use would be known.
+@@ -500,6 +505,27 @@ fn set_evicted(at: usize, evicted: bool) {
+ pub(crate) fn start() {
+     static STARTED: std::sync::Once = std::sync::Once::new();
+     if !on() {
++        if defrag_on() {
++            STARTED.call_once(|| {
++                let spawned = std::thread::Builder::new().name("darner-tex-defrag".into()).spawn(|| {
++                    crate::cores::keep_maintenance_off_fast_cores("darner-tex-defrag");
++                    {
++                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
++                        // SAFETY: this thread's own priority.
++                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
++                    }
++                    loop {
++                        std::thread::sleep(std::time::Duration::from_millis(DEFRAG_EVERY_MS));
++                        if let Some(host) = crate::host::host() {
++                            defrag_tick_standalone(host, crate::frame::current(), crate::host::now_ms());
++                        }
++                    }
++                });
++                if let Err(e) = spawned {
++                    tracing::warn!(error = %e, "standalone texture defrag thread could not be started");
++                }
++            });
++        }
+         return;
+     }
+     STARTED.call_once(|| {
+@@ -1822,6 +1848,19 @@ fn defrag_tick(host: &crate::host::Host, frame: u64, now_ms: u64) {
+     defrag_plan(&skip, frame, now_ms);
+ }
+ 
++/// Standalone defrag tick (without `DARNER_TEX_RESIDENCY=2` / `DARNER_SAMPLED_MARKS=1`):
++/// lands finished moves and plans sparse-block compaction whenever local VRAM usage exceeds
++/// 78% of the planned budget.
++fn defrag_tick_standalone(host: &crate::host::Host, frame: u64, now_ms: u64) {
++    defrag_land(host);
++    let Some([budget, used, ..]) = host.video_memory() else { return };
++    if budget == 0 || used <= (budget / 100) * 78 {
++        return;
++    }
++    let empty = HashSet::new();
++    defrag_plan(&empty, frame, now_ms);
++}
++
+ /// The copy of move `m` ran: its new texture becomes its title texture's
+ /// copy if nothing used that since the plan; the old one is retired as an
+ /// evicted one is (`super::REPLACED`), its slots made again at the next

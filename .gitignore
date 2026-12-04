@@ -1,0 +1,18 @@
+# Local runtime data (never commit user saves, caches, logs, or settings)
+data/
+portable.mode
+*.log
+*.sav
+*.csv
+*.dmp
+
+# Compiled binaries & release archives (distributed via GitHub Releases)
+EXELITY.exe
+runtime/exelity-runtime.exe
+runtime/D3D12/
+*.zip
+!source/darner-bd0de0c.zip
+
+# Proprietary user-supplied SDK DLLs (never redistribute)
+streamline/*.dll
+*.dll
