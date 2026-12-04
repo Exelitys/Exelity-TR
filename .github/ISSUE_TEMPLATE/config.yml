@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "🇹🇷 Kurulum Rehberi / 🇬🇧 Installation Guide"
+    url: https://github.com/Exelitys/Exelity-TR/blob/main/docs/INSTALL.tr.md
+    about: "Kurulum, DLSS/Streamline ve ilk önbellek hazırlama adımları / Setup, DLSS/Streamline & first-time preload guide"

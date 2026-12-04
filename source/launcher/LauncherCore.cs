@@ -99,9 +99,8 @@ namespace ExelityLauncher
 
             cfg.ApplyStorageMode(chosenMode);
 
-            // Fresh default language follows Windows UI culture
-            string ui = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
-            cfg.Language = (ui == "tr") ? "tr" : "en";
+            // Fresh installs default to Turkish; users can switch to English anytime from the top bar
+            cfg.Language = "tr";
 
             if (File.Exists(cfg.SettingsPath))
             {
